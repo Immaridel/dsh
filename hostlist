@@ -1,5 +1,84 @@
-#DNSName	Owner			OS				Groups					Description
-#--------	-----------		---------			-----------------------			---------------------
-cerbcl01	Unix			,all,rhel,			,test,					,SSH Client Test,
-cerbcl01	Unix			,all,ubuntu,			,dev,					,SSH Client Test,
-cerbcl01	Unix			,all,aix,			,prod,					,SSH Client Test,
+# ============================================================================
+#  dsh / dcp client inventory -- a plain Ansible INI inventory.
+#
+#  The same file feeds dsh/dcp and ansible, so the two always see the same
+#  clients in the same groups:
+#
+#      ansible -i hostlist prod -m ping
+#
+#  [group]                    the client named under the header is in that
+#                             group; name a client under as many groups as it
+#                             belongs to
+#  name owner=x desc="text"   host lines carry host variables.  dsh reads
+#                             owner= and desc= for its -d output, ansible
+#                             keeps them as ordinary host variables.  Put
+#                             them on the first line for a client: both dsh
+#                             and ansible carry them over the other lines.
+#  [name:children]            the entries are group names: their clients join
+#                             the parent group (dsh honours this too)
+#  [name:vars]                group variables for ansible; dsh ignores them
+#  #  or  ;                   a comment -- comment a client's lines out to
+#                             take it out of play for dsh and ansible alike
+#                             (this replaces the old ',off,' marker)
+# ============================================================================
+
+# DNSName       Owner   Description                    (was the OS column)
+[gamma]
+cerbcl01 owner=Unix desc="SSH Client Test"
+cerbcl02 owner=Unix desc="SSH Client Test"
+
+[wave1]
+cerbcl03 owner=Unix desc="SSH Client Test"
+cerbcl06 owner=Unix desc="SSH Client Test"
+cerbcl07 owner=Unix desc="SSH Client Test"
+
+[beta]
+cerbcl04 owner=Unix desc="SSH Client Test"
+cerbcl05 owner=Unix desc="SSH Client Test"
+
+[wave2]
+cerbcl08 owner=Unix desc="SSH Client Test"
+cerbcl09 owner=Unix desc="SSH Client Test"
+cerbcl010 owner=Unix desc="SSH Client Test"
+
+[wave3]
+cerbcl011 owner=Unix desc="SSH Client Test"
+cerbcl012 owner=Unix desc="SSH Client Test"
+
+[vio]
+cerbcl013 owner=Unix desc="VIO Server Test"
+
+# DNSName       Owner   Description                    (was the System Groups column)
+[test]
+cerbcl01
+cerbcl04
+#cerbcl014 owner=Unix desc="decommissioned client, kept for the record"
+
+[dev]
+cerbcl02
+cerbcl05
+
+[prod]
+cerbcl03
+cerbcl06
+cerbcl07
+cerbcl08
+cerbcl09
+cerbcl010
+cerbcl011
+cerbcl012
+cerbcl013
+
+# umbrella groups: a :children section lists child groups, and their clients
+# join the parent -- `dsh -g os`, `ansible -i hostlist os -m ping`
+[os:children]
+beta
+gamma
+wave1
+wave2
+wave3
+
+[env:children]
+dev
+prod
+test

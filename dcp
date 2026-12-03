@@ -5,7 +5,7 @@
 ## Added -t flag "because oh my god shut up, Clay" on 8/15/2017 ##
 ## Merged into dsh, kept as an entry point, 2026 ##
 #
-# dcp is dsh in copy mode.  Everything - the hostlist, the -o/-g selectors,
+# dcp is dsh in copy mode.  Everything - the hostlist, the -g group pattern,
 # scp -pr, the output layout - lives in dsh; the -s/-d/-t flags arrive here
 # unchanged.
 
