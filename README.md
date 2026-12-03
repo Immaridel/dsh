@@ -8,7 +8,7 @@ DSH (Distributed Shell) is a command-line utility for executing commands and cop
 
 1. Clone the repository:
    ```sh
-   git clone https://github.com/tarzeau/dsh.git
+   git clone https://github.com/Immaridel/dsh.git
    cd dsh
    ```
 
@@ -187,10 +187,7 @@ dsh -g groups
 - Always review the list of targeted clients before running commands, especially for destructive operations.
 
 ## Support and Contributions
-- For issues, feature requests, or contributions, please visit the GitHub repository: [https://github.com/tarzeau/dsh](https://github.com/tarzeau/dsh)
-
-## License
-DSH is licensed under the terms of the GNU General Public License version 2 (GPLv2). For more details, see the LICENSE file in the repository.
+- For issues, feature requests, or contributions, please visit the GitHub repository: [https://github.com/Immaridel/dsh](https://github.com/Immaridel/dsh)
 
 ## Acknowledgments
-- This utility was created by Tom Arzeau.
+- dsh and dcp were originally written by Steven Cameron in 2016.
