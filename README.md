@@ -1,5 +1,5 @@
 # DSH - Distributed Shell and Copy Utility
-**Version 2.1**
+**Version 2.2**
 
 ## Overview
 DSH (Distributed Shell) is a command-line utility for executing commands and copying files across multiple remote hosts concurrently. It supports parallel execution, color output, and uses a plain [Ansible INI inventory](https://docs.ansible.com/ansible/latest/reference_appendices/config.html#inventory) as its host list, so the same file drives both `dsh`/`dcp` and `ansible -i hostlist ...`.
@@ -89,6 +89,7 @@ dsh [options]
 - `-f`, `--hostlist=`: Specify the host list file
 - `-g`, `--group=`: Client selection, an Ansible group pattern. `groups` lists all groups. If not specified, every client in the hostlist is used
 - `-c`: Command to run on remote clients
+- `-u`, `--user=`: Connect to every client as this ssh user (overrides `REMOTE_USER` and the `vio` `padmin` account)
 - `-j`, `--jobs=`: Run against N clients at a time (default 5, or `PAR` in `.dshrc`)
 - `-d`, `--details`: Display detailed information about clients (name, owner, description), comma separated
 - `-v`, `--verbose`: Also show stderr and the exit status of any client that failed
@@ -109,9 +110,9 @@ dsh [options]
 | `groups` | list every group name |
 
 If no `-g` is given, every client in the file is used, except those
-commented out. Clients that belong to the `vio` group are VIO servers:
-they are contacted as `padmin` (or as `REMOTE_USER` if that is set),
-while every other client uses the normal ssh login.
+commented out. Clients that belong to the `vio` group are VIO servers.
+The login account, first match wins: `-u`, then `REMOTE_USER`, then `padmin`
+for `vio` clients; every other client uses the normal ssh login.
 
 ### dcp (Distributed Copy)
 ```sh
@@ -123,6 +124,7 @@ dcp [options]
 - `-g`, `--group=`: Client selection, an Ansible group pattern (see above). If not specified, every client in the hostlist is used
 - `-s`, `--source=`: Source file to copy
 - `-d`, `-t`, `--dest=`, `--destination=`, `--targ=`: Destination path on remote hosts (`-t` is dcp's other spelling of `-d`)
+- `-u`, `--user=`: Copy to every client as this ssh user (overrides `REMOTE_USER` and the `vio` `padmin` account)
 - `-j`, `--jobs=`: Run against N clients at a time (default 5, or `PAR` in `.dshrc`)
 - `-v`, `--verbose`: Enable verbose output
 - `-h`, `--help`: Display help information
@@ -134,6 +136,16 @@ Source and destination may also be given as two bare arguments.
 ### Run a command on multiple clients
 ```sh
 dsh -g wave1,wave2 -c "uptime"
+```
+
+### Run as a specific ssh user
+```sh
+dsh -g wave1 -c "last | grep reboot" -u proxy
+```
+
+### Copy as a specific ssh user
+```sh
+dsh --copy -g wave1,wave2 -s "/tmp/users" -d "/home/users" -u proxy
 ```
 
 ### Intersect two groups (old `-o wave3 -g prod`)

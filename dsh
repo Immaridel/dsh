@@ -15,7 +15,7 @@
 # Needs bash, coreutils, awk (mawk or gawk) and openssh-client only, all of
 # which are in a base Ubuntu 18.04 install.  dcp is a shim onto this script.
 
-VERSION="2.1.0"
+VERSION="2.2.0"
 
 # --------------------------------------------------------------- config ----
 # ~/.dshrc (or $DSHRC) is sourced when it exists; every value below can be set
@@ -81,6 +81,7 @@ usage() {
     echo -e "  ${LYELLOW}-j N${END}   talk to N clients at a time (default ${PAR}, set PAR in .dshrc)"
     echo -e "  ${LYELLOW}-v${END}      also show stderr and the exit status of any client that failed"
     echo -e "  ${LYELLOW}-d${END}      (dsh) print client name, owner and description, comma separated"
+    echo -e "  ${LYELLOW}-u USER${END} connect as USER (overrides REMOTE_USER and the vio padmin account)"
     echo -e "  ${LYELLOW}-h${END}      this help"
 }
 
@@ -101,7 +102,7 @@ if [ "$#" -eq 0 ]; then
     exit 1
 fi
 
-GROUP="" CMD="" SRC="" DEST="" DETAILS="" VERBOSE=""
+GROUP="" CMD="" SRC="" DEST="" DETAILS="" VERBOSE="" SSHUSER=""
 CLIENTS=()                                    # client names typed on the command line
 
 # value options must have a value: shift 2 on a trailing flag would loop
@@ -115,6 +116,7 @@ while [ "$#" -gt 0 ]; do
     -f) need_value "$@"; HOSTLIST="$2"; shift 2 ;;
     -j) need_value "$@"; PAR="$2"; shift 2 ;;
     -s) need_value "$@"; SRC="$2"; shift 2 ;;
+    -u) need_value "$@"; SSHUSER="$2"; shift 2 ;;
     -d)
         if [ "$MODE" = copy ]; then need_value "$@"; DEST="$2"; shift 2; else DETAILS="true"; shift; fi
         ;;
@@ -135,7 +137,8 @@ while [ "$#" -gt 0 ]; do
     --dest=*) DEST="${1#*=}"; shift ;;
     --destination=*) DEST="${1#*=}"; shift ;;
     --targ=*) DEST="${1#*=}"; shift ;;
-    --group | --command | --hostlist | --jobs | --source)
+    --user=* | --users=*) SSHUSER="${1#*=}"; shift ;;
+    --group | --command | --hostlist | --jobs | --source | --user | --users)
         echo "$1 requires an argument" >&2
         exit 1
         ;;
@@ -483,8 +486,9 @@ case " $SSH_OPTS " in
     ;;
 esac
 
-# Clients in the vio group are VIO servers, reached through the padmin
-# account; the rest keep the default (or REMOTE_USER) login.
+# The login account, first match wins: -u on the command line, then the
+# REMOTE_USER environment variable, and clients in the vio group fall back
+# to the padmin account every other client would not reach.
 VIO=" $(printf '%s\n' "$PARSE" |
     awk -F'\t' '$1 == "M" && $2 == "vio" { print $3 }' | tr '\n' ' ')"
 
@@ -499,8 +503,8 @@ if [ "${BASH_VERSINFO[0]}" -gt 4 ] ||
 fi
 
 one() {                                     # $1 slot id  $2 client
-    local f="$TMP/$1" target="$2" user="${REMOTE_USER-}"
-    case "$VIO" in *" $2 "*) user="${REMOTE_USER:-padmin}" ;; esac
+    local f="$TMP/$1" target="$2" user="${SSHUSER:-${REMOTE_USER-}}"
+    case "$VIO" in *" $2 "*) user="${user:-padmin}" ;; esac
     [ -n "$user" ] && target="$user@$2"
     if [ "$MODE" = copy ]; then
         scp -pr -o "ConnectTimeout=$CT" ${CM[@]+"${CM[@]}"} $SSH_OPTS -- \
