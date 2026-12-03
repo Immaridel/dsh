@@ -13,3 +13,18 @@ LYELLOW="\e[93m"
 END="\e[m"
 
 HOSTLIST="/path/to/your/hostlist"
+
+## EXECUTION ##
+# how many clients are contacted at the same time (-j on the command line)
+PAR="${PAR:-8}"
+
+# seconds before ssh gives up on a client that will not answer (-o
+# ConnectTimeout)
+CT="${CT:-3}"
+
+# extra options handed to ssh and scp.  dsh already passes ConnectTimeout and
+# a ControlPath of its own, so anything set here wins over those.
+SSH_OPTS="${SSH_OPTS:-}"
+
+# the ssh connection for each client, reused by every session of one run
+CM_PATH="${CM_PATH:-${TMPDIR:-/tmp}/dsh-${UID}/%h.%p}"

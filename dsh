@@ -1,100 +1,380 @@
 #!/bin/bash
-
+#
 ## Created by Steven Cameron on 8/22/2016 ##
 ## Updated by Steven Cameron on 3/09/2017 ##
-## Comment aded after git update branch creation
+## Merged with dcp and parallelised, 2026 ##
+#
+# One engine for both jobs the old pair did: run a command over ssh across a
+# group of clients, or copy a file over scp to a group of clients.  The
+# hostlist, the group columns, the -o/-g selectors, the colours and the output
+# layout are unchanged.  What changed is the work per client: the clients are
+# contacted concurrently, the hostlist is read once per run instead of three
+# times, and ssh connections are reused instead of renegotiated.
+#
+# Needs bash, coreutils, awk (mawk or gawk) and openssh-client only, all of
+# which are in a base Ubuntu 18.04 install.  dcp is a shim onto this script.
 
-# load env
-. ~/.dshrc
+VERSION="2.0.0"
 
-if [[ -z $1 ]]
-then
-        echo -e "${CYAN}DSH Help - Use ${LIME}dsh -o ${GREEN}groups ${END}or ${LIME}dsh -g ${GREEN}groups ${CYAN}to see all configured and OS and System groups"
+# --------------------------------------------------------------- config ----
+# ~/.dshrc (or $DSHRC) is sourced when it exists; every value below can be set
+# there or in the environment.
+DSHRC="${DSHRC:-$HOME/.dshrc}"
+[ -r "$DSHRC" ] && . "$DSHRC"
+
+COL="${COL:-50}"                       # width of the right aligned node label
+PAR="${PAR:-8}"                        # concurrent ssh/scp sessions
+CT="${CT:-3}"                          # ssh ConnectTimeout, seconds
+SSH_OPTS="${SSH_OPTS:-}"               # extra ssh/scp options (word split)
+CM_PATH="${CM_PATH:-${TMPDIR:-/tmp}/dsh-${UID}/%h.%p}"
+HOSTLIST="${HOSTLIST:-}"               # required: your hostlist file
+
+# The colour names are fixed and hold \e[..] text: expand the escapes once,
+# then use them as plain strings so remote output is never re-interpreted.
+[ -z "${RED+set}" ]     && RED='\e[31m'
+[ -z "${LRED+set}" ]    && LRED='\e[91m'
+[ -z "${GREEN+set}" ]   && GREEN='\e[32m'
+[ -z "${LIME+set}" ]    && LIME='\e[92m'
+[ -z "${CYAN+set}" ]    && CYAN='\e[36m'
+[ -z "${LCYAN+set}" ]   && LCYAN='\e[96m'
+[ -z "${YELLOW+set}" ]  && YELLOW='\e[33m'
+[ -z "${LYELLOW+set}" ] && LYELLOW='\e[93m'
+[ -z "${END+set}" ]     && END='\e[m'
+for _color in RED LRED GREEN LIME CYAN LCYAN YELLOW LYELLOW END; do
+    printf -v "$_color" '%b' "${!_color}"
+done
+unset _color
+
+# --------------------------------------------------------------- usage -----
+usage() {
+    if [ "$MODE" = copy ]; then
+        echo -e "${CYAN}DCP Help - Use ${LIME}dcp -o ${GREEN}groups ${END}${CYAN} or ${LIME}dcp -g ${GREEN}groups ${CYAN}to see all configured OS and System groups${END}"
         echo -e ""
         echo -e "${LYELLOW}The hostlist is located at ${LIME}${HOSTLIST}${END}"
         echo -e ""
-        echo -e "${LRED}Any groups displayed in this output are simply examples and could be outdated."
+        echo -e "${LRED}Any groups displayed in this output are simply examples and could be outdated.${END}"
+        echo -e ""
+        echo -e "${LYELLOW}$0${END} -o ${LYELLOW}aix${END}|${LYELLOW}rhel${END} -g ${LYELLOW}prod${END}|${LYELLOW}cert${END}|${LYELLOW}trec${END} ${CYAN}\"/source/file/path\"${END} ${LIME}\"/dest/file/path\"${END}${END}"
+        echo -e "${LCYAN}OR${END}"
+        echo -e "${LYELLOW}$0${END} -f ${LYELLOW}/path/to/host_list${END} -s ${CYAN}\"/source/file/path\"${END} -d ${LIME}\"/dest/file/path\"${END}${END}"
+        echo -e "${LCYAN}OR${END}"
+        echo -e "${LYELLOW}$0${END} -o ${LYELLOW}aix${END} -t ${LIME}\"/dest/file/path\"${END}   ${CYAN}(-t is another spelling of -d)${END}"
+    else
+        echo -e "${CYAN}DSH Help - Use ${LIME}dsh -o ${GREEN}groups ${END}${CYAN} or ${LIME}dsh -g ${GREEN}groups ${CYAN}to see all configured OS and System groups${END}"
+        echo -e ""
+        echo -e "${LYELLOW}The hostlist is located at ${LIME}${HOSTLIST}${END}"
+        echo -e ""
+        echo -e "${LRED}Any groups displayed in this output are simply examples and could be outdated.${END}"
         echo -e ""
         echo -e "${LYELLOW}$0${END} -o ${LYELLOW}aix${END}|${LYELLOW}linux${END} -g ${LYELLOW}prod${END}|${LYELLOW}dev${END}|${LYELLOW}test${END} -c \"${LIME}command here${END}\"${END}"
-        echo -e "${LCYAN}OR"
+        echo -e "${LCYAN}OR${END}"
         echo -e "${LYELLOW}$0${END} -f ${LYELLOW}/path/to/host_list${END} -c \"${LIME}command here${END}\"${END}"
-        echo -e ""
+    fi
+    echo -e ""
+    echo -e "${LIME}-o and -g take a comma separated list of groups: one flag is an OR, the${END}"
+    echo -e "${LIME}two flags together are an AND.  No -o/-g uses every client in the hostlist.${END}"
+    echo -e "${CYAN}Execution${END}"
+    echo -e "  ${LYELLOW}-j N${END}   talk to N clients at a time (default ${PAR}, set PAR in .dshrc)"
+    echo -e "  ${LYELLOW}-v${END}      also show stderr and the exit status of any client that failed"
+    echo -e "  ${LYELLOW}-d${END}      (dsh) print client name, owner and description, comma separated"
+    echo -e "  ${LYELLOW}-h${END}      this help"
+}
+
+# --------------------------------------------------------------- options ---
+# dcp reaches copy mode through DSH_MODE; a copy flag anywhere in the command
+# line does the same, so that -d can be the destination (copy) or the details
+# switch (exec) without knowing the mode before the arguments are read.
+MODE="${DSH_MODE:-exec}"
+for _arg in "$@"; do
+    case "$_arg" in
+    -s | -t | --source | --dest | --destination | --targ | --copy) MODE=copy; break ;;
+    esac
+done
+unset _arg
+
+if [ "$#" -eq 0 ]; then
+    usage
+    exit 1
+fi
+
+OS="" GROUP="" CMD="" SRC="" DEST="" DETAILS="" VERBOSE=""
+CLIENTS=()                                    # client names typed on the command line
+
+# value options must have a value: shift 2 on a trailing flag would loop
+need_value() { [ "$#" -ge 2 ] || { echo "$1 requires an argument" >&2; exit 1; }; }
+die()         { echo -e "${LRED}$*${END}" >&2; exit 1; }
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    -o) need_value "$@"; OS="$2"; shift 2 ;;
+    -g) need_value "$@"; GROUP="$2"; shift 2 ;;
+    -c) need_value "$@"; CMD="$2"; shift 2 ;;
+    -f) need_value "$@"; HOSTLIST="$2"; shift 2 ;;
+    -j) need_value "$@"; PAR="$2"; shift 2 ;;
+    -s) need_value "$@"; SRC="$2"; shift 2 ;;
+    -d)
+        if [ "$MODE" = copy ]; then need_value "$@"; DEST="$2"; shift 2; else DETAILS="true"; shift; fi
+        ;;
+    -t | --dest | --destination | --targ)           # -t is dcp's other spelling of -d
+        MODE=copy; need_value "$@"; DEST="$2"; shift 2
+        ;;
+    -v) VERBOSE="true"; shift ;;
+    -h | --help) usage; exit 1 ;;
+    -V | --version) echo "dsh $VERSION"; exit 0 ;;
+    --copy) MODE=copy; shift ;;
+    --details) DETAILS="true"; shift ;;
+    --verbose) VERBOSE="true"; shift ;;
+    --os=*) OS="${1#*=}"; shift ;;
+    --group=*) GROUP="${1#*=}"; shift ;;
+    --command=*) CMD="${1#*=}"; shift ;;
+    --hostlist=*) HOSTLIST="${1#*=}"; shift ;;
+    --jobs=*) PAR="${1#*=}"; shift ;;
+    --source=*) SRC="${1#*=}"; shift ;;
+    --dest=*) DEST="${1#*=}"; shift ;;
+    --destination=*) DEST="${1#*=}"; shift ;;
+    --targ=*) DEST="${1#*=}"; shift ;;
+    --os | --group | --command | --hostlist | --jobs | --source)
+        echo "$1 requires an argument" >&2
         exit 1
-fi
+        ;;
+    --) shift; while [ "$#" -gt 0 ]; do               # everything after -- is a client
+        CLIENTS[${#CLIENTS[@]}]="$1"; shift
+    done
+        ;;
+    -*)
+        die "unknown argument: $1"
+        ;;
+    *)
+        if [ "$MODE" = copy ]; then                  # copy takes src then dest
+            if   [ -z "$SRC" ];  then SRC="$1";  shift
+            elif [ -z "$DEST" ]; then DEST="$1"; shift
+            else die "unknown argument: $1"
+            fi
+        else
+            CLIENTS[${#CLIENTS[@]}]="$1"; shift      # exec takes client names
+        fi
+        ;;
+    esac
+done
 
-
-while [[ "$#" -gt 0 ]]
-do
-case "$1" in
-        -o) OS="$2"; shift 2;;
-        -g) GROUP="$2"; shift 2;;
-        -c) CMD="$2"; shift 2;;
-        -d) DETAILS="true"; shift;;
-
-        --os=*) os="{1#*=}"; shift 1;;
-        --group=*) group="{1#*=}"; shift 1;;
-        --command=*) command="{1#*=}"; shift 1;;
-        --os|--group|--command|--details) echo "$1 requires an argument" >&2; exit 1;;
-
-        -*) echo "unknown option: $1" >&2; exit 1;;
-        *) die "$1"; shift 1 ;;
+case "$PAR" in
+'' | *[!0-9]*) echo "-j needs a client count, got '$PAR'" >&2; exit 1 ;;
 esac
+[ "$PAR" -ge 1 ] || PAR=1
+
+if [ -z "$HOSTLIST" ] || [ ! -r "$HOSTLIST" ]; then
+    echo -e "${LRED}Hostlist not found${END} ${LYELLOW}(${HOSTLIST:-not set})${END}" >&2
+    echo -e "${LIME}Set HOSTLIST in ${DSHRC}${END} or pass ${LIME}-f /path/to/host_list${END}" >&2
+    exit 1
+fi
+
+# ------------------------------------------------------- hostlist reading --
+# $1 DNSName  $2 Owner  $3 OS groups  $4 System groups  $5 description
+# A '#' in the first field is a comment or header row; ',off,' in either group
+# column takes the client out of play.  Group names are comma padded, so a
+# plain index() finds them: no regex, and nothing typed on the command line
+# can break out of the match.
+#
+# selection($1 = column, $2 = comma separated groups) -> host names on stdout
+selection() {
+    if [ -z "$2" ]; then                       # no selector: every client
+        awk '!seen[$1]++ && $1 !~ /#/ && $3 !~ /,off,/ && $4 !~ /,off,/ { print $1 }' "$HOSTLIST"
+        return
+    fi
+    awk -v want="$2" -v col="$1" '
+        BEGIN { n = split(want, g, ",") }
+        $1 !~ /#/ && $3 !~ /,off,/ && $4 !~ /,off,/ {
+            for (i = 1; i <= n; i++)
+                if (g[i] != "" && index($col, "," g[i] ",")) { if (!seen[$1]++) print $1; next }
+        }
+    ' "$HOSTLIST"
+}
+
+# -o groups AND -g groups: a client has to be in one of each
+selection_both() {
+    awk -v os="$OS" -v gr="$GROUP" '
+        BEGIN { no = split(os, O, ","); ng = split(gr, G, ",") }
+        $1 !~ /#/ && $3 !~ /,off,/ && $4 !~ /,off,/ {
+            for (i = 1; i <= no; i++)
+                if (O[i] != "" && index($3, "," O[i] ",")) { inos = 1; break }
+            if (!inos) next
+            inos = 0
+            for (j = 1; j <= ng; j++)
+                if (G[j] != "" && index($4, "," G[j] ",")) { ingr = 1; break }
+            if (ingr) { ingr = 0; if (!seen[$1]++) print $1 }
+        }
+    ' "$HOSTLIST"
+}
+
+if [ "$OS" = groups ] || [ "$GROUP" = groups ]; then
+    awk '$1 !~ /#/ && $3 !~ /,off,/ && $4 !~ /,off,/ { print $3; print $4 }' "$HOSTLIST" |
+        tr ',' '\n' | awk 'NF' | sort -u
+    exit 0
+fi
+
+HOSTS=()
+while IFS= read -r _host; do
+    [ -n "$_host" ] && HOSTS[${#HOSTS[@]}]="$_host"
+done <<SELECTION
+$(
+    if [ -n "$OS" ] && [ -n "$GROUP" ]; then selection_both
+    elif [ -n "$OS" ]; then selection 3 "$OS"
+    elif [ -n "$GROUP" ]; then selection 4 "$GROUP"
+    else selection 0 ""
+    fi
+)
+SELECTION
+unset _host
+
+# Client names typed on the command line.  With a group selector they join the
+# selected clients (README 2.4); on their own they are the whole client list
+# (README 2.1), otherwise an unfiltered run would hit every client in play.
+# Anything not in the hostlist is an error: a typo must not run on nothing.
+if [ ${#CLIENTS[@]} -gt 0 ]; then
+    missing="$(
+        awk -v want="$(printf '%s\n' "${CLIENTS[@]}")" '
+            BEGIN { n = split(want, c, "\n"); for (i = 1; i <= n; i++) if (c[i] != "") have[c[i]] = 1 }
+            { sub(/\r$/, "") }
+            $1 in have { delete have[$1] }
+            END { for (k in have) print k }
+        ' "$HOSTLIST"
+    )"
+    [ -z "$missing" ] || die "Client not in hostlist (${missing//$'\n'/ })"
+    [ -n "$OS" ] || [ -n "$GROUP" ] || HOSTS=()
+    declare -A _seen=()
+    MERGED=()
+    for _host in ${HOSTS[@]+"${HOSTS[@]}"} "${CLIENTS[@]}"; do
+        [ -n "${_seen[$_host]-}" ] && continue
+        _seen[$_host]=1
+        MERGED[${#MERGED[@]}]="$_host"
+    done
+    HOSTS=(${MERGED[@]+"${MERGED[@]}"})
+    unset _seen MERGED _host
+fi
+
+# --------------------------------------------------------------- details ---
+# one pass, where the old dsh ran a grep per client. the hostlist is
+# whitespace aligned (DNSName, Owner, OS, System Groups, Description) and the
+# description is whatever is left past the fourth field.
+if [ -n "$DETAILS" ]; then
+    awk -v want="$(printf '%s,' ${HOSTS[@]+"${HOSTS[@]}"})" '
+        function tail(  i, s) {                     # hostlist wraps fields in commas
+            s = $5; for (i = 6; i <= NF; i++) s = s " " $i
+            sub(/^,/, "", s); sub(/,$/, "", s); return s
+        }
+        BEGIN { n = split(want, w, ","); for (i = 1; i <= n; i++) if (w[i] != "") have[w[i]] = 1 }
+        { sub(/\r$/, "") }
+        /Owner/ { if (!hd++) { sub(/^#/, "", $1); print $1 "," $2 "," tail() } next }
+        have[$1] { print $1 "," $2 "," tail() }
+    ' "$HOSTLIST"
+    exit 0
+fi
+
+# --------------------------------------------------------------- listing ---
+if [ "$MODE" = exec ] && [ -z "$CMD" ]; then
+    for _node in ${HOSTS[@]+"${HOSTS[@]}"}; do echo -e "${_node}"; done
+    echo -e "${LIME}# No command specified. Nodes in group listed instead. #${END}"
+    exit 1
+fi
+
+if [ "$MODE" = copy ]; then
+    if [ -z "$SRC" ] || [ -z "$DEST" ]; then
+        for _node in ${HOSTS[@]+"${HOSTS[@]}"}; do echo -e "${_node}"; done
+        echo -e "${LIME}# No ${LRED}source${LIME} and/or ${LRED}destination${LIME} specified. Nodes in group listed instead. #${END}"
+        [ -z "$SRC" ]  && echo -e "${LRED}You need to enter a source file path${END}."
+        [ -z "$DEST" ] && echo -e "${LRED}You need to enter a destination file path${END}."
+        exit 1
+    fi
+    if [ ! -e "$SRC" ]; then
+        echo -e "${LRED}Source not found${END} ${LYELLOW}(${SRC})${END}" >&2
+        exit 1
+    fi
+fi
+unset _node
+
+# --------------------------------------------------------------- running ---
+# ssh/scp session reuse: the first session to a client opens a control socket
+# that every later session in the run, and any dsh/dcp within the persist
+# window, rides on instead of paying a fresh handshake.
+CM=()
+CM_DIR=""
+case " $SSH_OPTS " in
+*ControlPath*) : ;;                                   # caller set it up
+*)
+    CM_DIR="${CM_PATH%/*}"
+    mkdir -p "$CM_DIR" 2>/dev/null
+    CM=(-o "ControlMaster=auto" -o "ControlPath=$CM_PATH" -o "ControlPersist=10")
+    ;;
+esac
+
+# padmin is the account for VIO servers, whichever OS group names them
+case ",${OS}," in
+*,vio,*) REMOTE_USER="${REMOTE_USER:-padmin}" ;;
+esac
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/dsh.XXXXXX")" || exit 1
+trap 'rm -rf "$TMP"; [ -n "$CM_DIR" ] && rmdir "$CM_DIR" 2>/dev/null' EXIT
+
+# bash 4.3+ reaps one finished session at a time; older bash drains the pool
+WAIT_N=0
+if [ "${BASH_VERSINFO[0]}" -gt 4 ] ||
+    { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 3 ]; }; then
+    WAIT_N=1
+fi
+
+one() {                                     # $1 slot id  $2 client
+    local f="$TMP/$1" target="$2"
+    [ -n "${REMOTE_USER-}" ] && target="${REMOTE_USER}@$2"
+    if [ "$MODE" = copy ]; then
+        scp -pr -o "ConnectTimeout=$CT" ${CM[@]+"${CM[@]}"} $SSH_OPTS -- \
+            "$SRC" "${target}:${DEST}" >"$f.out" 2>"$f.err"
+    else
+        ssh -n -o "ConnectTimeout=$CT" ${CM[@]+"${CM[@]}"} $SSH_OPTS -- \
+            "$target" "$CMD" >"$f.out" 2>"$f.err"
+    fi
+    printf '%s\n' "$?" >"$f.rc"             # last act: the block may be shown
+}
+
+# Blocks are shown in hostlist order, the order the old serial loop produced,
+# which ever order the sessions finish in.
+printer() {
+    local id host rc out failed=0 n=0
+    for host in ${HOSTS[@]+"${HOSTS[@]}"}; do
+        id="$(printf '%06d' "$n")"
+        while [ ! -e "$TMP/$id.rc" ]; do sleep 0.05; done
+        rc="$(cat "$TMP/$id.rc" 2>/dev/null)"
+        out="$(cat "$TMP/$id.out" 2>/dev/null)"
+        [ "$rc" = 0 ] || failed=$((failed + 1))
+        if [ "$MODE" = copy ]; then
+            printf '%s%s\n' "$out" "         :${LIME}${host}${END}"
+        else
+            printf '%s %*s\n' "$out" "$COL" "$host"
+        fi
+        if [ -n "$VERBOSE" ]; then
+            [ -s "$TMP/$id.err" ] && cat "$TMP/$id.err"
+            [ "$rc" = 0 ] || echo -e "${LRED}${host} exited ${rc}${END}"
+        fi
+        rm -f "$TMP/$id.out" "$TMP/$id.err" "$TMP/$id.rc"
+        n=$((n + 1))
+    done
+    [ "$failed" -gt 255 ] && failed=255
+    return "$failed"
+}
+
+printer &
+PRINT=$!
+
+id=0                                        # one id per client, for the printer
+run=0                                       # sessions in the air
+for host in ${HOSTS[@]+"${HOSTS[@]}"}; do
+    while [ "$run" -ge "$PAR" ]; do         # a free slot before another session
+        if [ "$WAIT_N" = 1 ]; then wait -n; run=$((run - 1)); else wait; run=0; fi
+    done
+    one "$(printf '%06d' "$id")" "$host" &
+    id=$((id + 1))
+    run=$((run + 1))
 done
 
-if [[ $GROUP = "groups" ]]
-then
-awk '$4 !~ /,off,/ && $1 !~ /#/ {print $3,$4}' ${HOSTLIST} | sed 's!,!!' | sed 's!,! !g' | awk '{ for (i=1; i<=NF; i++) print $i }' | sort -u
-fi
-
-if [[ $OS = "groups" ]]
-then
-awk '$4 !~ /,off,/ && $1 !~ /#/ {print $3,$4}' ${HOSTLIST} | sed 's!,!!' | sed 's!,! !g' | awk '{ for (i=1; i<=NF; i++) print $i }' | sort -u
-fi
-
-if [[ -z $OS ]]
-then
-        NODELOOP=$(awk '$4 = /,'${GROUP}',/ && $4 !~ /,off,/ && $1 !~ /#/ {print $1}' ${HOSTLIST})
-fi
-
-if [[ -z $GROUP ]]
-then
-        NODELOOP=$(awk '$3 = /,'${OS}',/ && $4 !~ /,off,/ && $1 !~ /#/ {print $1}' ${HOSTLIST})
-fi
-
-if [[ -n $OS && -n $GROUP ]]
-then
-        NODELOOP=$(awk '$3 = /,'${OS}',/ && $4 = /,'${GROUP}',/ && $4 !~ /,off,/ && $1 !~ /#/ {print $1}' ${HOSTLIST})
-fi
-
-if [[ -n $DETAILS ]]
-then
-grep Owner ${HOSTLIST} | awk '{print $1, $2, $5}' | sed 's!#!!' | sed 's! !,!' | sed 's! !,!'
-for NODES in $NODELOOP
-do
-        export ${NODES}
-        grep -w ${NODES} ${HOSTLIST} | awk '{$3=$4="   ";gsub("   ", c); print $0}' | sed 's! !,!'
-done
-exit 1
-fi
-
-if [[ -z $CMD ]]
-then
-for NODES in $NODELOOP
-do
-        export ${NODES}
-        echo -e "${NODES}"
-done
-echo -e "${LIME}# No command specified. Nodes in group listed instead. #${END}"
-exit 1
-fi
-
-for NODES in $NODELOOP
-do
-export $NODES
-if [[ $OS = "vio" ]]
-then
-        echo -e "$(/usr/bin/ssh  -o ConnectTimeout=3 padmin@$NODES $CMD)" "$(printf "%${COL}s" "$NODES")"
-else
-        echo -e "$(/usr/bin/ssh  -o ConnectTimeout=3 $NODES $CMD)" "$(printf "%${COL}s" "$NODES")"
-fi
-done 2>/dev/null
+wait "$PRINT"
+STATUS=$?
+exit "$STATUS"
