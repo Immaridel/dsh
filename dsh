@@ -1,100 +1,561 @@
 #!/bin/bash
-
+#
 ## Created by Steven Cameron on 8/22/2016 ##
 ## Updated by Steven Cameron on 3/09/2017 ##
-## Comment aded after git update branch creation
+## Merged with dcp and parallelised, 2026 ##
+#
+# One engine for both jobs the old pair did: run a command over ssh across a
+# group of clients, or copy a file over scp to a group of clients.  The
+# colours and the output layout are unchanged; the work per client changed:
+# the clients are contacted concurrently, the hostlist is read once per run
+# instead of three times, and ssh connections are reused instead of
+# renegotiated.  In 2.1 the hostlist became a plain Ansible INI inventory and
+# the -o and -g selectors became one -g taking an Ansible group pattern.
+#
+# Needs bash, coreutils, awk (mawk or gawk) and openssh-client only, all of
+# which are in a base Ubuntu 18.04 install.  dcp is a shim onto this script.
 
-# load env
-. ~/.dshrc
+VERSION="2.2.0"
 
-if [[ -z $1 ]]
-then
-        echo -e "${CYAN}DSH Help - Use ${LIME}dsh -o ${GREEN}groups ${END}or ${LIME}dsh -g ${GREEN}groups ${CYAN}to see all configured and OS and System groups"
+# --------------------------------------------------------------- config ----
+# ~/.dshrc (or $DSHRC) is sourced when it exists; every value below can be set
+# there or in the environment.
+DSHRC="${DSHRC:-$HOME/.dshrc}"
+[ -r "$DSHRC" ] && . "$DSHRC"
+
+COL="${COL:-50}"                       # width of the right aligned node label
+PAR="${PAR:-8}"                        # concurrent ssh/scp sessions
+CT="${CT:-3}"                          # ssh ConnectTimeout, seconds
+SSH_OPTS="${SSH_OPTS:-}"               # extra ssh/scp options (word split)
+CM_PATH="${CM_PATH:-${TMPDIR:-/tmp}/dsh-${UID}/%h.%p}"
+HOSTLIST="${HOSTLIST:-}"               # required: your hostlist file
+
+# The colour names are fixed and hold \e[..] text: expand the escapes once,
+# then use them as plain strings so remote output is never re-interpreted.
+[ -z "${RED+set}" ]     && RED='\e[31m'
+[ -z "${LRED+set}" ]    && LRED='\e[91m'
+[ -z "${GREEN+set}" ]   && GREEN='\e[32m'
+[ -z "${LIME+set}" ]    && LIME='\e[92m'
+[ -z "${CYAN+set}" ]    && CYAN='\e[36m'
+[ -z "${LCYAN+set}" ]   && LCYAN='\e[96m'
+[ -z "${YELLOW+set}" ]  && YELLOW='\e[33m'
+[ -z "${LYELLOW+set}" ] && LYELLOW='\e[93m'
+[ -z "${END+set}" ]     && END='\e[m'
+for _color in RED LRED GREEN LIME CYAN LCYAN YELLOW LYELLOW END; do
+    printf -v "$_color" '%b' "${!_color}"
+done
+unset _color
+
+# --------------------------------------------------------------- usage -----
+usage() {
+    if [ "$MODE" = copy ]; then
+        echo -e "${CYAN}DCP Help - Use ${LIME}dcp -g ${GREEN}groups ${END}${CYAN}to see all configured groups${END}"
         echo -e ""
-        echo -e "${LYELLOW}The hostlist is located at ${LIME}${HOSTLIST}${END}"
+        echo -e "${LYELLOW}The hostlist is located at ${LIME}${HOSTLIST}${END}${LYELLOW}, a plain Ansible INI inventory.${END}"
         echo -e ""
-        echo -e "${LRED}Any groups displayed in this output are simply examples and could be outdated."
+        echo -e "${LRED}Any groups displayed in this output are simply examples and could be outdated.${END}"
         echo -e ""
-        echo -e "${LYELLOW}$0${END} -o ${LYELLOW}aix${END}|${LYELLOW}linux${END} -g ${LYELLOW}prod${END}|${LYELLOW}dev${END}|${LYELLOW}test${END} -c \"${LIME}command here${END}\"${END}"
-        echo -e "${LCYAN}OR"
+        echo -e "${LYELLOW}$0${END} -g ${LYELLOW}wave3,prod${END}|${LYELLOW}wave3:&prod${END} ${CYAN}\"/source/file/path\"${END} ${LIME}\"/dest/file/path\"${END}${END}"
+        echo -e "${LCYAN}OR${END}"
+        echo -e "${LYELLOW}$0${END} -f ${LYELLOW}/path/to/host_list${END} -s ${CYAN}\"/source/file/path\"${END} -d ${LIME}\"/dest/file/path\"${END}${END}"
+        echo -e "${LCYAN}OR${END}"
+        echo -e "${LYELLOW}$0${END} -g ${LYELLOW}prod${END} -t ${LIME}\"/dest/file/path\"${END}   ${CYAN}(-t is another spelling of -d)${END}"
+    else
+        echo -e "${CYAN}DSH Help - Use ${LIME}dsh -g ${GREEN}groups ${END}${CYAN}to see all configured groups${END}"
+        echo -e ""
+        echo -e "${LYELLOW}The hostlist is located at ${LIME}${HOSTLIST}${END}${LYELLOW}, a plain Ansible INI inventory.${END}"
+        echo -e ""
+        echo -e "${LRED}Any groups displayed in this output are simply examples and could be outdated.${END}"
+        echo -e ""
+        echo -e "${LYELLOW}$0${END} -g ${LYELLOW}wave1,wave2${END} -c \"${LIME}command here${END}\"${END}"
+        echo -e "${LCYAN}OR${END}"
         echo -e "${LYELLOW}$0${END} -f ${LYELLOW}/path/to/host_list${END} -c \"${LIME}command here${END}\"${END}"
-        echo -e ""
+    fi
+    echo -e ""
+    echo -e "${LIME}-g takes an Ansible group pattern:${END}"
+    echo -e "${LYELLOW}  wave1,wave2 ${CYAN}either group (${LCYAN}:${CYAN} does the same)      wave3:&prod ${CYAN}in both${END}"
+    echo -e "${LYELLOW}  all:!test   ${CYAN}every client but test           wave*     ${CYAN}wildcard on client names${END}"
+    echo -e "${LYELLOW}  groups      ${CYAN}list every group in the hostlist${END}"
+    echo -e "${LIME}No -g uses every client in the hostlist.${END}"
+    echo -e "${CYAN}Execution${END}"
+    echo -e "  ${LYELLOW}-j N${END}   talk to N clients at a time (default ${PAR}, set PAR in .dshrc)"
+    echo -e "  ${LYELLOW}-v${END}      also show stderr and the exit status of any client that failed"
+    echo -e "  ${LYELLOW}-d${END}      (dsh) print client name, owner and description, comma separated"
+    echo -e "  ${LYELLOW}-u USER${END} connect as USER (overrides REMOTE_USER and the vio padmin account)"
+    echo -e "  ${LYELLOW}-h${END}      this help"
+}
+
+# --------------------------------------------------------------- options ---
+# dcp reaches copy mode through DSH_MODE; a copy flag anywhere in the command
+# line does the same, so that -d can be the destination (copy) or the details
+# switch (exec) without knowing the mode before the arguments are read.
+MODE="${DSH_MODE:-exec}"
+for _arg in "$@"; do
+    case "$_arg" in
+    -s | -t | --source | --dest | --destination | --targ | --copy) MODE=copy; break ;;
+    esac
+done
+unset _arg
+
+if [ "$#" -eq 0 ]; then
+    usage
+    exit 1
+fi
+
+GROUP="" CMD="" SRC="" DEST="" DETAILS="" VERBOSE="" SSHUSER=""
+CLIENTS=()                                    # client names typed on the command line
+
+# value options must have a value: shift 2 on a trailing flag would loop
+need_value() { [ "$#" -ge 2 ] || { echo "$1 requires an argument" >&2; exit 1; }; }
+die()         { echo -e "${LRED}$*${END}" >&2; exit 1; }
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    -g) need_value "$@"; GROUP="$2"; shift 2 ;;
+    -c) need_value "$@"; CMD="$2"; shift 2 ;;
+    -f) need_value "$@"; HOSTLIST="$2"; shift 2 ;;
+    -j) need_value "$@"; PAR="$2"; shift 2 ;;
+    -s) need_value "$@"; SRC="$2"; shift 2 ;;
+    -u) need_value "$@"; SSHUSER="$2"; shift 2 ;;
+    -d)
+        if [ "$MODE" = copy ]; then need_value "$@"; DEST="$2"; shift 2; else DETAILS="true"; shift; fi
+        ;;
+    -t | --dest | --destination | --targ)           # -t is dcp's other spelling of -d
+        MODE=copy; need_value "$@"; DEST="$2"; shift 2
+        ;;
+    -v) VERBOSE="true"; shift ;;
+    -h | --help) usage; exit 1 ;;
+    -V | --version) echo "dsh $VERSION"; exit 0 ;;
+    --copy) MODE=copy; shift ;;
+    --details) DETAILS="true"; shift ;;
+    --verbose) VERBOSE="true"; shift ;;
+    --group=*) GROUP="${1#*=}"; shift ;;
+    --command=*) CMD="${1#*=}"; shift ;;
+    --hostlist=*) HOSTLIST="${1#*=}"; shift ;;
+    --jobs=*) PAR="${1#*=}"; shift ;;
+    --source=*) SRC="${1#*=}"; shift ;;
+    --dest=*) DEST="${1#*=}"; shift ;;
+    --destination=*) DEST="${1#*=}"; shift ;;
+    --targ=*) DEST="${1#*=}"; shift ;;
+    --user=* | --users=*) SSHUSER="${1#*=}"; shift ;;
+    --group | --command | --hostlist | --jobs | --source | --user | --users)
+        echo "$1 requires an argument" >&2
         exit 1
-fi
+        ;;
+    --) shift; while [ "$#" -gt 0 ]; do               # everything after -- is a client
+        CLIENTS[${#CLIENTS[@]}]="$1"; shift
+    done
+        ;;
+    -*)
+        die "unknown argument: $1"
+        ;;
+    *)
+        if [ "$MODE" = copy ]; then                  # copy takes src then dest
+            if   [ -z "$SRC" ];  then SRC="$1";  shift
+            elif [ -z "$DEST" ]; then DEST="$1"; shift
+            else die "unknown argument: $1"
+            fi
+        else
+            CLIENTS[${#CLIENTS[@]}]="$1"; shift      # exec takes client names
+        fi
+        ;;
+    esac
+done
 
-
-while [[ "$#" -gt 0 ]]
-do
-case "$1" in
-        -o) OS="$2"; shift 2;;
-        -g) GROUP="$2"; shift 2;;
-        -c) CMD="$2"; shift 2;;
-        -d) DETAILS="true"; shift;;
-
-        --os=*) os="{1#*=}"; shift 1;;
-        --group=*) group="{1#*=}"; shift 1;;
-        --command=*) command="{1#*=}"; shift 1;;
-        --os|--group|--command|--details) echo "$1 requires an argument" >&2; exit 1;;
-
-        -*) echo "unknown option: $1" >&2; exit 1;;
-        *) die "$1"; shift 1 ;;
+case "$PAR" in
+'' | *[!0-9]*) echo "-j needs a client count, got '$PAR'" >&2; exit 1 ;;
 esac
+[ "$PAR" -ge 1 ] || PAR=1
+
+if [ -z "$HOSTLIST" ] || [ ! -r "$HOSTLIST" ]; then
+    echo -e "${LRED}Hostlist not found${END} ${LYELLOW}(${HOSTLIST:-not set})${END}" >&2
+    echo -e "${LIME}Set HOSTLIST in ${DSHRC}${END} or pass ${LIME}-f /path/to/host_list${END}" >&2
+    exit 1
+fi
+
+# ------------------------------------------------------- hostlist reading --
+# The hostlist is a plain Ansible INI inventory: the same file feeds dsh/dcp
+# and `ansible -i hostlist all -m ping`.
+#
+#   [group]                the clients named under it are members of the group
+#   name owner=x desc="y"  host lines carry host variables; dsh reads owner=
+#                          and desc= for its -d output, Ansible keeps them as
+#                          ordinary host variables
+#   [name:children]        the entries are groups: their clients join the
+#                          parent group (dsh honours this too)
+#   [name:vars]            group variables: Ansible reads them, dsh skips them
+#   # or ;                 a comment; commenting a client out takes it out of
+#                          play for dsh and for Ansible alike
+#
+# parse_hostlist reads the file once and prints tab separated records that
+# every pass below works from:
+#
+#   H host owner desc    every client, first-appearance order
+#   M group host         explicit membership
+#   G group              declared group (a section name)
+#   C parent child       a :children edge
+#
+parse_hostlist() {
+    awk '
+        BEGIN { OFS = "\t" }
+        {
+            sub(/\r$/, "")
+            sub(/^[ \t]+/, "")
+            if ($0 == "" || substr($0, 1, 1) == "#" || substr($0, 1, 1) == ";") next
+
+            if (substr($0, 1, 1) == "[") {                # a section header
+                end = index($0, "]")
+                if (end == 0) next
+                name = substr($0, 2, end - 2)
+                low = tolower(name)
+                cur = ""; skip = 0; mode = "host"
+                if (low ~ /:vars$/) { skip = 1; next }
+                if (low ~ /:children$/) {
+                    mode = "children"
+                    name = substr(name, 1, length(name) - 9)
+                }
+                if (name == "") next
+                cur = name
+                if (!(cur in gdecl)) { gdecl[cur] = 1; print "G", cur }
+                next
+            }
+            if (skip) next
+
+            if (mode == "children") {            # words are child group names
+                sub(/[ \t][#;].*$/, "")          # inline comment on a child line
+                nf = split($0, w, /[ \t]+/)
+                for (i = 1; i <= nf; i++) {
+                    if (w[i] == "") continue
+                    if (!(w[i] in gdecl)) { gdecl[w[i]] = 1; print "G", w[i] }
+                    print "C", cur, w[i]
+                }
+                next
+            }
+
+            # a host line: the first word is the client, the rest are host
+            # variables, key=value, "quoted" to keep spaces
+            match($0, /^[^ \t]+/)
+            host = substr($0, 1, RLENGTH)
+            rest = substr($0, RLENGTH + 1)
+            if (!(host in hseen)) { hseen[host] = ++nh; horder[nh] = host }
+
+            pos = 1; L = length(rest)
+            for (;;) {
+                while (pos <= L && substr(rest, pos, 1) ~ /[ \t]/) pos++
+                if (pos > L || substr(rest, pos, 1) == "#") break   # inline
+                tok = ""; q = ""
+                while (pos <= L) {
+                    c = substr(rest, pos, 1)
+                    if (q != "") {
+                        if (c == q) q = ""; else tok = tok c
+                        pos++
+                        continue
+                    }
+                    if (c == "\"" || c == "\047") { q = c; pos++; continue }
+                    if (c ~ /[ \t]/) {          # "key = value" has spaces too
+                        p2 = pos
+                        while (p2 <= L && substr(rest, p2, 1) ~ /[ \t]/) p2++
+                        if (p2 < L && substr(rest, p2, 1) == "=") {
+                            p2++
+                            while (p2 <= L && substr(rest, p2, 1) ~ /[ \t]/) p2++
+                            tok = tok "="; pos = p2; continue
+                        }
+                        break
+                    }
+                    tok = tok c; pos++
+                }
+                eq = index(tok, "=")
+                if (eq > 1) {
+                    key = substr(tok, 1, eq - 1); val = substr(tok, eq + 1)
+                    if (key == "owner" && owner[host] == "") owner[host] = val
+                    else if (key == "desc" && desc[host] == "") desc[host] = val
+                }
+            }
+
+            grp = (cur != "" ? cur : "ungrouped")    # outside a section: plain
+            if (!(grp in gdecl)) { gdecl[grp] = 1; print "G", grp }
+            if (!((grp SUBSEP host) in mseen)) {
+                mseen[grp SUBSEP host] = 1
+                print "M", grp, host
+            }
+        }
+        END {
+            for (i = 1; i <= nh; i++) {
+                h = horder[i]
+                print "H", h, owner[h], desc[h]
+            }
+        }
+    ' "$HOSTLIST"
+}
+
+PARSE="$(parse_hostlist)"
+
+if [ "$GROUP" = groups ]; then
+    { printf '%s\n' "$PARSE" | awk -F'\t' '$1 == "G" { print $2 }'; echo all; } |
+        sort -u
+    exit 0
+fi
+
+# selection(pattern) -> client names, hostlist order, on stdout.  The pattern
+# is the Ansible group pattern: , and : join (either), &name must also match,
+# !name must not, * ? and [...] match client names, all is every client.  A
+# group or client that is not in the hostlist stops the run.  Names are
+# compared as text and only client names are matched against a converted
+# wildcard, so nothing typed here can break out of the match.
+selection() {
+    printf '%s\n' "$PARSE" | awk -F'\t' -v pat="$1" '
+        $1 == "H" { nh++; hosts[nh] = $2; ishost[$2] = 1 }
+        $1 == "M" { mem[$2 SUBSEP $3] = 1 }
+        $1 == "G" { gname[$2] = 1 }
+        $1 == "C" { nc++; cpar[nc] = $2; cchi[nc] = $3; gname[$2] = 1 }
+
+        function g2re(g,   i, n, c, j, out) {     # wildcard -> anchored regex
+            out = "^"; n = length(g)
+            for (i = 1; i <= n; i++) {
+                c = substr(g, i, 1)
+                if (c == "*") out = out ".*"
+                else if (c == "?") out = out "."
+                else if (c == "[" && (j = index(substr(g, i), "]")) > 0) {
+                    out = out substr(g, i, j); i += j - 1
+                }
+                else if (index("[]^.${}()|+\\", c)) out = out "\\" c
+                else out = out c
+            }
+            return out "$"
+        }
+
+        function resolve(t,   k, a, i, re) {      # t -> curset, 0 if unknown
+            for (k in curset) delete curset[k]
+            if (t == "all") {
+                for (i = 1; i <= nh; i++) curset[hosts[i]] = 1
+                return 1
+            }
+            if (t in gname) {
+                for (k in mem) {
+                    split(k, a, SUBSEP)
+                    if (a[1] == t) curset[a[2]] = 1
+                }
+                return 1
+            }
+            if (t ~ /[*?[]/) {                    # wildcard client name
+                re = g2re(t)
+                for (i = 1; i <= nh; i++)
+                    if (hosts[i] ~ re) curset[hosts[i]] = 1
+                return 1
+            }
+            if (t in ishost) { curset[t] = 1; return 1 }
+            return 0
+        }
+
+        END {
+            for (;;) {        # [name:children]: parents absorb their children
+                n0 = 0
+                for (k in mem) nk[++n0] = k
+                changed = 0
+                for (e = 1; e <= nc; e++)
+                    for (i = 1; i <= n0; i++) {
+                        split(nk[i], a, SUBSEP)
+                        if (a[1] == cchi[e] && !((cpar[e] SUBSEP a[2]) in mem)) {
+                            mem[cpar[e] SUBSEP a[2]] = 1
+                            changed = 1
+                        }
+                    }
+                if (!changed) break
+            }
+
+            npos = 0; nreq = 0
+            if (pat != "") {
+                np = split(pat, pats, /[:,]/)
+                for (i = 1; i <= np; i++) {
+                    t = pats[i]
+                    if (t == "") continue
+                    lead = substr(t, 1, 1)
+                    if (lead == "!" || lead == "&") {
+                        t = substr(t, 2); kind = lead
+                    } else kind = "+"
+                    if (t == "") continue
+                    if (!resolve(t)) {
+                        print "unknown group or client: " t > "/dev/stderr"
+                        exit 1
+                    }
+                    if (kind == "+") {
+                        npos++
+                        for (h in curset) res[h] = 1
+                    } else if (kind == "!") {
+                        for (h in curset) exc[h] = 1
+                    } else {
+                        nreq++
+                        for (h in curset) reqc[h]++
+                    }
+                }
+            }
+
+            for (i = 1; i <= nh; i++) {           # hostlist order
+                h = hosts[i]
+                if (npos == 0) {                  # exclusions only: all clients
+                    if ((h in exc) || reqc[h] != nreq) continue
+                } else if (!((h in res) && !(h in exc) && reqc[h] == nreq)) {
+                    continue
+                }
+                print h
+            }
+        }
+    '
+}
+
+# selection writes the reason for a failure to stderr; die only reports that
+# the run stopped.
+SEL="$(selection "$GROUP")" || die "client selection failed"
+HOSTS=()
+while IFS= read -r _host; do
+    [ -n "$_host" ] && HOSTS[${#HOSTS[@]}]="$_host"
+done <<<"$SEL"
+unset _host SEL
+
+# Client names typed on the command line.  With a group pattern they join the
+# selected clients (README 2.4); on their own they are the whole client list
+# (README 2.1), otherwise an unfiltered run would hit every client in play.
+# Anything not in the hostlist is an error: a typo must not run on nothing.
+if [ ${#CLIENTS[@]} -gt 0 ]; then
+    missing="$(
+        printf '%s\n' "$PARSE" | awk -F'\t' -v want="$(printf '%s\n' "${CLIENTS[@]}")" '
+            BEGIN { n = split(want, c, "\n") }
+            $1 == "H" { have[$2] = 1 }
+            END { for (i = 1; i <= n; i++) if (c[i] != "" && !(c[i] in have)) print c[i] }
+        '
+    )"
+    [ -z "$missing" ] || die "Client not in hostlist (${missing//$'\n'/ })"
+    [ -n "$GROUP" ] || HOSTS=()
+    declare -A _seen=()
+    MERGED=()
+    for _host in ${HOSTS[@]+"${HOSTS[@]}"} "${CLIENTS[@]}"; do
+        [ -n "${_seen[$_host]-}" ] && continue
+        _seen[$_host]=1
+        MERGED[${#MERGED[@]}]="$_host"
+    done
+    HOSTS=(${MERGED[@]+"${MERGED[@]}"})
+    unset _seen MERGED _host
+fi
+
+# --------------------------------------------------------------- details ---
+# DNSName,Owner,Description taken from the host variables in the parsed
+# records: one pass, where the old dsh ran a grep per client.
+if [ -n "$DETAILS" ]; then
+    echo "DNSName,Owner,Description"
+    printf '%s\n' "$PARSE" | awk -F'\t' -v want="$(printf '%s,' ${HOSTS[@]+"${HOSTS[@]}"})" '
+        BEGIN { n = split(want, w, ","); for (i = 1; i <= n; i++) if (w[i] != "") have[w[i]] = 1 }
+        $1 == "H" && ($2 in have) { print $2 "," $3 "," $4 }
+    '
+    exit 0
+fi
+
+# --------------------------------------------------------------- listing ---
+if [ "$MODE" = exec ] && [ -z "$CMD" ]; then
+    for _node in ${HOSTS[@]+"${HOSTS[@]}"}; do echo -e "${_node}"; done
+    echo -e "${LIME}# No command specified. Nodes in group listed instead. #${END}"
+    exit 1
+fi
+
+if [ "$MODE" = copy ]; then
+    if [ -z "$SRC" ] || [ -z "$DEST" ]; then
+        for _node in ${HOSTS[@]+"${HOSTS[@]}"}; do echo -e "${_node}"; done
+        echo -e "${LIME}# No ${LRED}source${LIME} and/or ${LRED}destination${LIME} specified. Nodes in group listed instead. #${END}"
+        [ -z "$SRC" ]  && echo -e "${LRED}You need to enter a source file path${END}."
+        [ -z "$DEST" ] && echo -e "${LRED}You need to enter a destination file path${END}."
+        exit 1
+    fi
+    if [ ! -e "$SRC" ]; then
+        echo -e "${LRED}Source not found${END} ${LYELLOW}(${SRC})${END}" >&2
+        exit 1
+    fi
+fi
+unset _node
+
+# --------------------------------------------------------------- running ---
+# ssh/scp session reuse: the first session to a client opens a control socket
+# that every later session in the run, and any dsh/dcp within the persist
+# window, rides on instead of paying a fresh handshake.
+CM=()
+CM_DIR=""
+case " $SSH_OPTS " in
+*ControlPath*) : ;;                                   # caller set it up
+*)
+    CM_DIR="${CM_PATH%/*}"
+    mkdir -p "$CM_DIR" 2>/dev/null
+    CM=(-o "ControlMaster=auto" -o "ControlPath=$CM_PATH" -o "ControlPersist=10")
+    ;;
+esac
+
+# The login account, first match wins: -u on the command line, then the
+# REMOTE_USER environment variable, and clients in the vio group fall back
+# to the padmin account every other client would not reach.
+VIO=" $(printf '%s\n' "$PARSE" |
+    awk -F'\t' '$1 == "M" && $2 == "vio" { print $3 }' | tr '\n' ' ')"
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/dsh.XXXXXX")" || exit 1
+trap 'rm -rf "$TMP"; [ -n "$CM_DIR" ] && rmdir "$CM_DIR" 2>/dev/null' EXIT
+
+# bash 4.3+ reaps one finished session at a time; older bash drains the pool
+WAIT_N=0
+if [ "${BASH_VERSINFO[0]}" -gt 4 ] ||
+    { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 3 ]; }; then
+    WAIT_N=1
+fi
+
+one() {                                     # $1 slot id  $2 client
+    local f="$TMP/$1" target="$2" user="${SSHUSER:-${REMOTE_USER-}}"
+    case "$VIO" in *" $2 "*) user="${user:-padmin}" ;; esac
+    [ -n "$user" ] && target="$user@$2"
+    if [ "$MODE" = copy ]; then
+        scp -pr -o "ConnectTimeout=$CT" ${CM[@]+"${CM[@]}"} $SSH_OPTS -- \
+            "$SRC" "${target}:${DEST}" >"$f.out" 2>"$f.err"
+    else
+        ssh -n -o "ConnectTimeout=$CT" ${CM[@]+"${CM[@]}"} $SSH_OPTS -- \
+            "$target" "$CMD" >"$f.out" 2>"$f.err"
+    fi
+    printf '%s\n' "$?" >"$f.rc"             # last act: the block may be shown
+}
+
+# Blocks are shown in hostlist order, the order the old serial loop produced,
+# which ever order the sessions finish in.
+printer() {
+    local id host rc out failed=0 n=0
+    for host in ${HOSTS[@]+"${HOSTS[@]}"}; do
+        id="$(printf '%06d' "$n")"
+        while [ ! -e "$TMP/$id.rc" ]; do sleep 0.05; done
+        rc="$(cat "$TMP/$id.rc" 2>/dev/null)"
+        out="$(cat "$TMP/$id.out" 2>/dev/null)"
+        [ "$rc" = 0 ] || failed=$((failed + 1))
+        if [ "$MODE" = copy ]; then
+            printf '%s%s\n' "$out" "         :${LIME}${host}${END}"
+        else
+            printf '%s %*s\n' "$out" "$COL" "$host"
+        fi
+        if [ -n "$VERBOSE" ]; then
+            [ -s "$TMP/$id.err" ] && cat "$TMP/$id.err"
+            [ "$rc" = 0 ] || echo -e "${LRED}${host} exited ${rc}${END}"
+        fi
+        rm -f "$TMP/$id.out" "$TMP/$id.err" "$TMP/$id.rc"
+        n=$((n + 1))
+    done
+    [ "$failed" -gt 255 ] && failed=255
+    return "$failed"
+}
+
+printer &
+PRINT=$!
+
+id=0                                        # one id per client, for the printer
+run=0                                       # sessions in the air
+for host in ${HOSTS[@]+"${HOSTS[@]}"}; do
+    while [ "$run" -ge "$PAR" ]; do         # a free slot before another session
+        if [ "$WAIT_N" = 1 ]; then wait -n; run=$((run - 1)); else wait; run=0; fi
+    done
+    one "$(printf '%06d' "$id")" "$host" &
+    id=$((id + 1))
+    run=$((run + 1))
 done
 
-if [[ $GROUP = "groups" ]]
-then
-awk '$4 !~ /,off,/ && $1 !~ /#/ {print $3,$4}' ${HOSTLIST} | sed 's!,!!' | sed 's!,! !g' | awk '{ for (i=1; i<=NF; i++) print $i }' | sort -u
-fi
-
-if [[ $OS = "groups" ]]
-then
-awk '$4 !~ /,off,/ && $1 !~ /#/ {print $3,$4}' ${HOSTLIST} | sed 's!,!!' | sed 's!,! !g' | awk '{ for (i=1; i<=NF; i++) print $i }' | sort -u
-fi
-
-if [[ -z $OS ]]
-then
-        NODELOOP=$(awk '$4 = /,'${GROUP}',/ && $4 !~ /,off,/ && $1 !~ /#/ {print $1}' ${HOSTLIST})
-fi
-
-if [[ -z $GROUP ]]
-then
-        NODELOOP=$(awk '$3 = /,'${OS}',/ && $4 !~ /,off,/ && $1 !~ /#/ {print $1}' ${HOSTLIST})
-fi
-
-if [[ -n $OS && -n $GROUP ]]
-then
-        NODELOOP=$(awk '$3 = /,'${OS}',/ && $4 = /,'${GROUP}',/ && $4 !~ /,off,/ && $1 !~ /#/ {print $1}' ${HOSTLIST})
-fi
-
-if [[ -n $DETAILS ]]
-then
-grep Owner ${HOSTLIST} | awk '{print $1, $2, $5}' | sed 's!#!!' | sed 's! !,!' | sed 's! !,!'
-for NODES in $NODELOOP
-do
-        export ${NODES}
-        grep -w ${NODES} ${HOSTLIST} | awk '{$3=$4="   ";gsub("   ", c); print $0}' | sed 's! !,!'
-done
-exit 1
-fi
-
-if [[ -z $CMD ]]
-then
-for NODES in $NODELOOP
-do
-        export ${NODES}
-        echo -e "${NODES}"
-done
-echo -e "${LIME}# No command specified. Nodes in group listed instead. #${END}"
-exit 1
-fi
-
-for NODES in $NODELOOP
-do
-export $NODES
-if [[ $OS = "vio" ]]
-then
-        echo -e "$(/usr/bin/ssh  -o ConnectTimeout=3 padmin@$NODES $CMD)" "$(printf "%${COL}s" "$NODES")"
-else
-        echo -e "$(/usr/bin/ssh  -o ConnectTimeout=3 $NODES $CMD)" "$(printf "%${COL}s" "$NODES")"
-fi
-done 2>/dev/null
+wait "$PRINT"
+STATUS=$?
+exit "$STATUS"

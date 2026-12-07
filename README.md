@@ -1,114 +1,205 @@
+# DSH - Distributed Shell and Copy Utility
+**Version 2.2**
+
 ## Overview
+DSH (Distributed Shell) is a command-line utility for executing commands and copying files across multiple remote hosts concurrently. It supports parallel execution, color output, and uses a plain [Ansible INI inventory](https://docs.ansible.com/ansible/latest/reference_appendices/config.html#inventory) as its host list, so the same file drives both `dsh`/`dcp` and `ansible -i hostlist ...`.
 
-These tools were written to allow you to add hostnames from your environment into a file called "hostlist" and then add those clients to both a system group and an OS group, as desired.  As long as the file stays seperated into neatly defined colums, you'll be able to call combinations of those groups to deploy commands and files to groups of nodes, as you see fit.
-  
-## .dshrc file
-This file should exist in your home directory (`~/.dshrc`) and contains a number of variables that you can customize to your liking, should you desire.  The primary field to pay attention to in this file is the `HOSTLIST` variable, which needs to point towards your customized hostlist file on your system.
+## Installation
 
-The `COL` variable defaults to 50 to help support terminals with restricted display sizes, such as AIX consoles and legacy terminal emulators, but can be changed as desired.
+1. Clone the repository:
+   ```sh
+   git clone https://github.com/Immaridel/dsh.git
+   cd dsh
+   ```
 
-Colors can be changed to any ANSI code you'd like, as long as the color names themselves stay the same.  Any alterations to these existing color names or additions of new colors will require you to update/edit the DSH or DCP scripts directly.
-```
-## COLUMNS ##
-COL="50"
+2. Make the script executable:
+   ```sh
+   chmod +x dsh
+   ```
 
-## COLORS ##
-RED="\e[31m"
-LRED="\e[91m"
-GREEN="\e[32m"
-LIME="\e[92m"
-CYAN="\e[36m"
-LCYAN="\e[96m"
-YELLOW="\e[33m"
-LYELLOW="\e[93m"
-END="\e[m"
+3. Move it to a directory in your PATH (optional):
+   ```sh
+   mv dsh /usr/local/bin/
+   ```
 
-HOSTLIST="/path/to/your/hostlist"
-```
+4. Create a host list file (see below) and set its path in `.dshrc`.
 
-  
-## hostlist file
+## Configuration
 
-Below is an example of a properly formatted hostlist file.  This file is simply named "hostlist" by default, but you can name it anything you like as long as the full path the file is correct specified in your .dshrc file in your home directory.
+DSH reads `~/.dshrc` at startup (set the `DSHRC` environment variable to
+put it elsewhere). Everything in it is a plain shell variable:
 
-```  
-#DNSName        Owner                OS                System Groups           Description
-#--------       -----------          ---------         -------------           -----------------
-nodecl01        Linux Team           ,all,rhel,        ,test,                  ,SSH Test Client,
-nodecl02        Linux Team           ,all,ubuntu,      ,dev,                   ,SSH Test Client,
-nodecl02        Linux Team           ,all,aix,         ,prod,                  ,SSH Test Client,
-```
-**Note:** You may either add a comment `#` to the beginning of a line or add the word `,off,` to either the OS or Groups column to prevent a client from being included in DSH or DCP calls, if desired.
+- HOSTLIST: Path to the host list file (required)
+- PAR: How many clients are contacted at a time (default 8, `-j` overrides)
+- CT: Seconds before ssh gives up on an unresponsive client (default 3)
+- COL: Width of the right-aligned client-name column (default 50)
+- SSH_OPTS: Extra options handed to ssh and scp
+- CM_PATH: Path template for the per-client ssh control socket
+- RED, LRED, GREEN, LIME, CYAN, LCYAN, YELLOW, LYELLOW, END: the ANSI colour escapes used in output
 
-## DSH Usage
-
-### Description
-DSH allows you to issue commands over SSH to multile clients configured in the hostlist file provided with the script.  
-For best results, SSH keys should be set up from the issuing server to any clients you add to the hostlist file.
-
-### Options
-```
-Calling dsh without arguments will provide a short help guide with examples.
-
--o      specify OS groups to be included in the command as defined in the hostlist file
-        entering the word "groups" will provide a list of all OS and System Groups defined in the hostlist file
--g      specify System Groups to be included in the command as defined in the hostlist file
-        entering the word "groups" will provide a list of all OS and System Groups defined in the hostlist file
--c      Command to be run against all OS and System Groups specified in the command. This argument can be wrapped in "quotes"
-        if needed. Any variables that need to be executed on the locally on the remote client should be escaped with a backslash
-        as well as any addition quotes added into the command string.  Any variables that are not escaped are evaluated from the
-        environment of the host issuing the DSH command, allowing you to specifiy paths and other variables to the remote host.
--d      output details about the clients specified in the commands in comma-delimted format
+Example `.dshrc`:
+```sh
+HOSTLIST=~/bin/dsh/hostlist
+SSH_OPTS="-i ~/.ssh/id_rsa"
 ```
 
-### Examples
-List all clients in the "rhel" OS group:
+## Host List Format
 
-`dsh -o rhel`
+The host list is a standard Ansible INI inventory: groups are `[name]`
+sections, hosts are one per line, and group metadata travels as host
+variables. `dsh` reads two of them — `owner` and `desc`, shown by `-d` —
+while Ansible and the rest of the infrastructure are free to add any others
+(`ansible_user`, `ansible_python_interpreter`, ...).
 
-List all clients in the "prod" System Group:
+```ini
+# Decommissioned clients stay in the file, commented out, instead of
+# carrying an ,off, flag; commented lines are ignored by dsh and Ansible.
+cerbcl014 owner=Unix desc="decommissioned client, kept for the record"
 
-`dsh -g prod`
+[gamma]
+cerbcl01 owner=Unix desc="SSH Client Test"
 
-Execute the `date` command on all RHEL production clients:
+[wave1]
+cerbcl03 owner=Unix desc="Production Client Test"
 
-`dsh -o rhel -g prod -c "date"`
+[prod]
+cerbcl07 owner=Unix desc="Production Client Test"
 
-## DCP Usage
+[os:children]
+gamma
+wave1
+prod
 
-### Description
-DSH allows you to copy files from the issuing host over SCP to multile clients configured in the hostlist file provided with the script.  
-For best results, SSH keys should be set up from the issuing server to any clients you add to the hostlist file.
-
-### Options
-```
-Calling dcp without arguments will provide a short help guide with examples.
-
--o      specify OS groups to be included in the command as defined in the hostlist file
-        entering the word "groups" will provide a list of all OS and System Groups defined in the hostlist file
--g      specify System Groups to be included in the command as defined in the hostlist file
-        entering the word "groups" will provide a list of all OS and System Groups defined in the hostlist file
--s      Source file to be copied to the specified clients.  File can be in relative or absolute path, and can include
-        environment variables local to the issuing host, such as $PWD, if desired.
--d      Destination file location for the specified clients.  File should be an absolute path, but can include 
-        environment variables local to the issuing host, such as $PWD, if desired.
--t      Target location for the client.  Exactly the same as -d
-        This option exists at the request of a coworker who couldn't remember -d.  Thanks, Clay.
+[prod:vars]
+ansible_user=tom
 ```
 
-### Examples
-List all clients in the "rhel" OS group:
+Group names are arbitrary; the old fixed OS/System columns are gone. The
+`[name:children]` sections build any hierarchy you need (an `all` group
+always exists implicitly).
 
-`dcp -o rhel`
+## Usage
 
-List all clients in the "prod" System Group:
+### dsh
+```sh
+dsh [options]
+```
 
-`dcp -g prod`
+#### Options
+- `-f`, `--hostlist=`: Specify the host list file
+- `-g`, `--group=`: Client selection, an Ansible group pattern. `groups` lists all groups. If not specified, every client in the hostlist is used
+- `-c`: Command to run on remote clients
+- `-u`, `--user=`: Connect to every client as this ssh user (overrides `REMOTE_USER` and the `vio` `padmin` account)
+- `-j`, `--jobs=`: Run against N clients at a time (default 5, or `PAR` in `.dshrc`)
+- `-d`, `--details`: Display detailed information about clients (name, owner, description), comma separated
+- `-v`, `--verbose`: Also show stderr and the exit status of any client that failed
+- `-h`, `--help`: Display help information
+- `-V`, `--version`: Print the version
+- Client names may be given bare on the command line, or after `--`
 
-copy the `/etc/sudoers` file from the issuing DCP server to all RHEL production clients.
+#### Group patterns
+`-g` takes the same pattern language as `ansible -i hostlist <pattern>`:
 
-`dcp -o rhel -g prod -s "/etc/sudoers" -d "/etc/sudoers"`
+| Pattern | Meaning |
+|---|---|
+| `wave1,wave2` or `wave1:wave2` | union of the two groups |
+| `wave3:&prod` | clients in both `wave3` and `prod` |
+| `all:!test` | every client except those in `test` |
+| `wave*`, `cerbcl0?`, `cerbcl01[0-2]` | name wildcards |
+| `os` | a group, including `[os:children]` groups |
+| `groups` | list every group name |
 
-copy the `/etc/sudoers` file from the issuing DCP server to all RHEL production clients, but to the /tmp/ directory.
+If no `-g` is given, every client in the file is used, except those
+commented out. Clients that belong to the `vio` group are VIO servers.
+The login account, first match wins: `-u`, then `REMOTE_USER`, then `padmin`
+for `vio` clients; every other client uses the normal ssh login.
 
-`dcp -o rhel -g prod -s "/etc/sudoers" -d "/tmp/"`
+### dcp (Distributed Copy)
+```sh
+dcp [options]
+```
+
+#### Options
+- `-f`, `--hostlist=`: Specify the host list file
+- `-g`, `--group=`: Client selection, an Ansible group pattern (see above). If not specified, every client in the hostlist is used
+- `-s`, `--source=`: Source file to copy
+- `-d`, `-t`, `--dest=`, `--destination=`, `--targ=`: Destination path on remote hosts (`-t` is dcp's other spelling of `-d`)
+- `-u`, `--user=`: Copy to every client as this ssh user (overrides `REMOTE_USER` and the `vio` `padmin` account)
+- `-j`, `--jobs=`: Run against N clients at a time (default 5, or `PAR` in `.dshrc`)
+- `-v`, `--verbose`: Enable verbose output
+- `-h`, `--help`: Display help information
+
+Source and destination may also be given as two bare arguments.
+
+## Examples
+
+### Run a command on multiple clients
+```sh
+dsh -g wave1,wave2 -c "uptime"
+```
+
+### Run as a specific ssh user
+```sh
+dsh -g wave1 -c "last | grep reboot" -u proxy
+```
+
+### Copy as a specific ssh user
+```sh
+dsh --copy -g wave1,wave2 -s "/tmp/users" -d "/home/users" -u proxy
+```
+
+### Intersect two groups (old `-o wave3 -g prod`)
+```sh
+dsh -g 'wave3:&prod' -c "uptime"
+```
+
+### Exclude a group
+```sh
+dsh -g 'env:!test' -c "uptime"
+```
+
+### Copy a file to multiple hosts
+```sh
+dcp -g 'wave3:&prod' -s /tmp/script.sh -d /tmp/script.sh
+```
+
+### Run a command on clients from the command line
+```sh
+dsh cerbcl01 cerbcl02 -c "uptime"
+```
+
+### List all clients in a group
+```sh
+dsh -g test
+```
+
+### Display detailed information about clients in a group
+```sh
+dsh -g 'wave3:&prod' -d
+```
+
+### List all groups
+```sh
+dsh -g groups
+```
+
+## Output
+
+- Each line of output is prefixed with the hostname, right-aligned in a column sized to the longest client name.
+- Output is colored when writing to a terminal.
+
+## Exit Status
+- 0: Success
+- 1: Error or usage information
+- Other: Maximum exit status of the remote commands
+
+## Security Considerations
+- Ensure that you have the necessary permissions to execute commands and copy files on remote hosts.
+- Be cautious when using wildcards in group patterns to avoid unintended execution on multiple hosts.
+- Always review the list of targeted clients before running commands, especially for destructive operations.
+
+## Support and Contributions
+- For issues, feature requests, or contributions, please visit the GitHub repository: [https://github.com/Immaridel/dsh](https://github.com/Immaridel/dsh)
+
+## Acknowledgments
+- dsh and dcp were originally written by Steven Cameron in 2016.
